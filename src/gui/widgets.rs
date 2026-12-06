@@ -132,8 +132,30 @@ pub fn fmt_f(x: f64, d: usize) -> String {
     if s.trim_start_matches('-').chars().all(|c| c == '0' || c == ',') { s.trim_start_matches('-').to_string() } else { s }
 }
 
-/// Animated triode: glowing heater, grid, plates and electrons. `current` 0..1.
-pub fn draw_tube(p: &Painter, rect: Rect, time: f64, current: f32) {
+/// What the animated tube looks like.
+#[derive(Clone, Copy)]
+pub struct TubeLook {
+    pub grids: usize,
+    pub systems: u32,
+    pub beam: bool,
+    pub metal: bool,
+    pub pins: usize,
+}
+
+impl Default for TubeLook {
+    fn default() -> Self {
+        TubeLook { grids: 1, systems: 1, beam: false, metal: false, pins: 7 }
+    }
+}
+
+const GRID_COLORS: [Color32; 3] = [Color32::from_rgb(170, 150, 110), Color32::from_rgb(120, 170, 130), Color32::from_rgb(130, 150, 190)];
+
+pub fn grid_color(i: usize) -> Color32 {
+    GRID_COLORS[i.min(2)]
+}
+
+/// Animated tube: glowing heater, grids, plates and electrons. `current` 0..1.
+pub fn draw_tube(p: &Painter, rect: Rect, time: f64, current: f32, look: TubeLook) {
     let w = rect.width();
     let base_h = rect.height() * 0.13;
     let glass = Rect::from_min_max(pos2(rect.left() + w * 0.15, rect.top()), pos2(rect.right() - w * 0.15, rect.bottom() - base_h));
@@ -152,54 +174,27 @@ pub fn draw_tube(p: &Painter, rect: Rect, time: f64, current: f32) {
 
     let top = glass.top() + glass.height() * 0.24;
     let bottom = glass.bottom() - glass.height() * 0.12;
-    let cx = center.x;
-    let plate_gap = glass.width() * 0.30;
 
     // Mica spacers.
     for y in [top - 6.0, bottom + 6.0] {
         p.line_segment([pos2(glass.left() + 8.0, y), pos2(glass.right() - 8.0, y)], Stroke::new(3.0, Color32::from_rgba_unmultiplied(200, 200, 190, 90)));
     }
 
-    // Electrons fly from the cathode to both plates; fluorescence on the plates.
-    let n = (current.clamp(0.0, 1.0) * 70.0) as usize;
-    for i in 0..n {
-        let phase = ((time * 0.9 + i as f64 * 0.618_034) % 1.0) as f32;
-        let y = top + ((i as f32 * 0.381_966 + 0.13) % 1.0) * (bottom - top);
-        let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
-        let x = cx + dir * (6.0 + phase * (plate_gap - 10.0));
-        p.circle_filled(pos2(x, y), 1.6, Color32::from_rgba_unmultiplied(130, 150, 255, (220.0 * (1.0 - 0.6 * phase)) as u8));
+    let n_sys = look.systems.clamp(1, 2) as usize;
+    let half = glass.width() / 2.0 / n_sys as f32;
+    for s in 0..n_sys {
+        let cx = glass.left() + half * (2 * s + 1) as f32;
+        electrodes(p, cx, half, top, bottom, time, current, flicker, &look);
     }
 
-    // Plates.
-    for dir in [-1.0f32, 1.0] {
-        let x0 = cx + dir * plate_gap;
-        let plate = Rect::from_two_pos(pos2(x0, top), pos2(x0 + dir * glass.width() * 0.08, bottom));
-        p.rect_filled(plate, 2.0, Color32::from_rgb(78, 80, 90));
-        p.rect_stroke(plate, 2.0, Stroke::new(1.0, Color32::from_rgb(120, 122, 132)), StrokeKind::Inside);
-        let inner = Rect::from_two_pos(pos2(x0, top), pos2(x0 - dir * 4.0, bottom));
-        p.rect_filled(inner, 0.0, Color32::from_rgba_unmultiplied(90, 110, 255, (90.0 * current) as u8));
+    if look.metal {
+        p.rect_filled(glass, round, Color32::from_rgba_unmultiplied(92, 96, 108, 175));
+        let mut y = glass.top() + 18.0;
+        while y < glass.bottom() - 6.0 {
+            p.line_segment([pos2(glass.left() + 3.0, y), pos2(glass.right() - 3.0, y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 154, 166, 60)));
+            y += 9.0;
+        }
     }
-
-    // Grid windings.
-    let grid_x = plate_gap * 0.45;
-    for dir in [-1.0f32, 1.0] {
-        p.line_segment([pos2(cx + dir * grid_x, top - 4.0), pos2(cx + dir * grid_x, bottom + 4.0)], Stroke::new(1.5, Color32::from_rgb(170, 150, 110)));
-    }
-    let mut y = top;
-    while y < bottom {
-        p.line_segment([pos2(cx - grid_x, y), pos2(cx + grid_x, y + 1.5)], Stroke::new(0.8, Color32::from_rgba_unmultiplied(170, 150, 110, 160)));
-        y += 5.0;
-    }
-
-    // Cathode with glowing heater.
-    let cathode = Rect::from_center_size(pos2(cx, (top + bottom) / 2.0), vec2(6.0, bottom - top));
-    let mut y = cathode.top() + 6.0;
-    while y < cathode.bottom() {
-        glow(p, pos2(cx, y), 3.5, NEON, 0.35 * flicker);
-        y += 14.0;
-    }
-    p.rect_filled(cathode, 2.0, lerp(Color32::from_rgb(120, 70, 50), Color32::from_rgb(255, 150, 70), flicker));
-
     // Glass outline and reflection.
     p.rect_stroke(glass, round, Stroke::new(1.5, Color32::from_rgba_unmultiplied(210, 225, 255, 110)), StrokeKind::Inside);
     p.line_segment(
@@ -211,10 +206,68 @@ pub fn draw_tube(p: &Painter, rect: Rect, time: f64, current: f32) {
     let base = Rect::from_min_max(pos2(glass.left() - 4.0, glass.bottom()), pos2(glass.right() + 4.0, rect.bottom() - 8.0));
     p.rect_filled(base, 4.0, Color32::from_rgb(28, 24, 22));
     p.rect_stroke(base, 4.0, Stroke::new(1.0, Color32::from_rgb(60, 52, 46)), StrokeKind::Inside);
-    for i in 0..7 {
-        let x = base.left() + 8.0 + i as f32 * (base.width() - 16.0) / 6.0;
+    let pins = look.pins.max(2);
+    for i in 0..pins {
+        let x = base.left() + 8.0 + i as f32 * (base.width() - 16.0) / (pins - 1) as f32;
         p.line_segment([pos2(x, base.bottom()), pos2(x, rect.bottom())], Stroke::new(2.0, Color32::from_rgb(170, 170, 176)));
     }
+}
+
+/// One electrode system centred at `cx`, `half` wide on each side.
+#[allow(clippy::too_many_arguments)]
+fn electrodes(p: &Painter, cx: f32, half: f32, top: f32, bottom: f32, time: f64, current: f32, flicker: f32, look: &TubeLook) {
+    let plate_gap = half * 0.6;
+
+    // Electrons fly from the cathode to both plates.
+    let n = (current.clamp(0.0, 1.0) * 70.0 / look.systems.max(1) as f32) as usize;
+    for i in 0..n {
+        let phase = ((time * 0.9 + i as f64 * 0.618_034) % 1.0) as f32;
+        let y = top + ((i as f32 * 0.381_966 + 0.13) % 1.0) * (bottom - top);
+        let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let x = cx + dir * (6.0 + phase * (plate_gap - 10.0));
+        p.circle_filled(pos2(x, y), 1.6, Color32::from_rgba_unmultiplied(130, 150, 255, (220.0 * (1.0 - 0.6 * phase)) as u8));
+    }
+
+    // Plates, with blue fluorescence where the electrons land.
+    for dir in [-1.0f32, 1.0] {
+        let x0 = cx + dir * plate_gap;
+        let plate = Rect::from_two_pos(pos2(x0, top), pos2(x0 + dir * half * 0.16, bottom));
+        p.rect_filled(plate, 2.0, Color32::from_rgb(78, 80, 90));
+        p.rect_stroke(plate, 2.0, Stroke::new(1.0, Color32::from_rgb(120, 122, 132)), StrokeKind::Inside);
+        let inner = Rect::from_two_pos(pos2(x0, top), pos2(x0 - dir * 4.0, bottom));
+        p.rect_filled(inner, 0.0, Color32::from_rgba_unmultiplied(90, 110, 255, (90.0 * current.clamp(0.0, 1.0)) as u8));
+    }
+
+    // Grid windings, innermost first; beam plates replace the third grid.
+    for g in 0..look.grids {
+        let gx = plate_gap * (0.25 + 0.6 * (g + 1) as f32 / (look.grids + 1) as f32);
+        let color = grid_color(g);
+        if g == 2 && look.beam {
+            for dir in [-1.0f32, 1.0] {
+                for (y0, y1) in [(top - 2.0, top + 14.0), (bottom - 14.0, bottom + 2.0)] {
+                    p.line_segment([pos2(cx + dir * gx, y0), pos2(cx + dir * (gx - 6.0), y1)], Stroke::new(2.5, color));
+                }
+            }
+            continue;
+        }
+        for dir in [-1.0f32, 1.0] {
+            p.line_segment([pos2(cx + dir * gx, top - 4.0), pos2(cx + dir * gx, bottom + 4.0)], Stroke::new(1.5, color));
+        }
+        let mut y = top;
+        while y < bottom {
+            p.line_segment([pos2(cx - gx, y), pos2(cx + gx, y + 1.5)], Stroke::new(0.8, alpha(color, 0.6)));
+            y += 5.0 + 2.5 * g as f32;
+        }
+    }
+
+    // Cathode with glowing heater.
+    let cathode = Rect::from_center_size(pos2(cx, (top + bottom) / 2.0), vec2(6.0, bottom - top));
+    let mut y = cathode.top() + 6.0;
+    while y < cathode.bottom() {
+        glow(p, pos2(cx, y), 3.5, NEON, 0.35 * flicker);
+        y += 14.0;
+    }
+    p.rect_filled(cathode, 2.0, lerp(Color32::from_rgb(120, 70, 50), Color32::from_rgb(255, 150, 70), flicker));
 }
 
 #[cfg(test)]

@@ -1,60 +1,67 @@
 mod amp_lab;
+mod circuit_editor;
 mod computer;
-mod designer;
-mod tube_lab;
+mod isa_designer;
+mod valve_designer;
 mod widgets;
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, TextStyle};
 use serde::{Deserialize, Serialize};
-use vacsim::analog::tubes::{catalog, Triode};
+use vacsim::analog::tubes::{catalog, Kind, Tube};
+use vacsim::analog::valve::{presets, ValveDesign};
 use widgets::*;
 
+/// Variant names are stored in save files: `Tubes` is the tube designer, `Designer` the instruction-set designer.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Tab {
     Tubes,
     Amp,
-    Computer,
+    Circuits,
     Designer,
+    Computer,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct App {
     tab: Tab,
-    custom_tubes: Vec<Triode>,
-    tube_lab: tube_lab::TubeLab,
+    valves: Vec<ValveDesign>,
+    valve_designer: valve_designer::ValveDesigner,
+    circuits: circuit_editor::CircuitEditor,
     amp_lab: amp_lab::AmpLab,
+    isa_designer: isa_designer::IsaDesigner,
     computer: computer::ComputerPanel,
-    designer: designer::Designer,
 }
 
 impl Default for App {
     fn default() -> Self {
         App {
             tab: Tab::Tubes,
-            custom_tubes: Vec::new(),
-            tube_lab: Default::default(),
+            valves: Vec::new(),
+            valve_designer: Default::default(),
+            circuits: Default::default(),
             amp_lab: Default::default(),
+            isa_designer: Default::default(),
             computer: Default::default(),
-            designer: Default::default(),
         }
     }
 }
 
-/// Built-in and user tubes, built-in first.
-fn all_tubes(custom: &[Triode]) -> Vec<Triode> {
-    catalog().into_iter().chain(custom.iter().cloned()).collect()
+/// Every buildable tube: measured models, templates and the user's own designs.
+fn all_tubes(valves: &[ValveDesign]) -> Vec<Tube> {
+    let built = presets().into_iter().chain(valves.iter().cloned()).map(|d| d.report()).filter(|r| r.errors.is_empty()).map(|r| r.tube);
+    catalog().into_iter().chain(built).collect()
 }
 
-fn find_tube(custom: &[Triode], name: &str) -> Triode {
-    all_tubes(custom).into_iter().find(|t| t.name == name).unwrap_or_else(|| catalog()[0].clone())
+fn find_tube(tubes: &[Tube], name: &str) -> Tube {
+    tubes.iter().find(|t| t.name == name).cloned().unwrap_or_else(|| catalog()[0].clone())
 }
 
-/// Combo box over all tubes; returns true when the choice changed.
-fn tube_combo(ui: &mut egui::Ui, id: &str, custom: &[Triode], name: &mut String) -> bool {
+/// Combo box over amplifying tubes (diodes cannot switch or amplify); true when the choice changed.
+fn tube_combo(ui: &mut egui::Ui, id: &str, tubes: &[Tube], name: &mut String) -> bool {
     let before = name.clone();
-    egui::ComboBox::from_id_salt(id).selected_text(name.as_str()).show_ui(ui, |ui| {
-        for t in all_tubes(custom) {
+    egui::ComboBox::from_id_salt(id).selected_text(name.as_str()).width(220.0).show_ui(ui, |ui| {
+        for t in tubes.iter().filter(|t| t.kind != Kind::Diode) {
             ui.selectable_value(name, t.name.clone(), t.name.as_str());
         }
     });
@@ -65,9 +72,10 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_style(&cc.egui_ctx);
         let mut app: App = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
-        // Saved data is user-editable on disk: drop broken tubes, clamp designs.
-        app.custom_tubes.retain(Triode::is_valid);
-        app.designer.sanitize();
+        // Saved data is user-editable on disk: clamp designs into buildable ranges.
+        app.valves.iter_mut().for_each(ValveDesign::sanitize);
+        app.circuits.sanitize();
+        app.isa_designer.sanitize();
         app.computer.sanitize();
         app
     }
@@ -106,14 +114,15 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 34.0), egui::Sense::hover());
-                    draw_tube(ui.painter(), rect, ui.input(|i| i.time), 0.5);
+                    draw_tube(ui.painter(), rect, ui.input(|i| i.time), 0.5, TubeLook::default());
                     ui.label(RichText::new("VAKUUM-SIMULATOR").size(24.0).strong().color(AMBER));
                     ui.add_space(24.0);
                     for (tab, label) in [
-                        (Tab::Tubes, "🔬 Röhren-Labor"),
+                        (Tab::Tubes, "🔬 Röhren-Designer"),
                         (Tab::Amp, "📈 Verstärker"),
+                        (Tab::Circuits, "🔀 Schaltungen"),
+                        (Tab::Designer, "📜 Befehlssatz"),
                         (Tab::Computer, "💡 Röhrencomputer"),
-                        (Tab::Designer, "🛠 Computer-Designer"),
                     ] {
                         let text = RichText::new(label).size(17.0);
                         if ui.selectable_label(self.tab == tab, text).clicked() {
@@ -123,16 +132,18 @@ impl eframe::App for App {
                 });
             });
 
+        let tubes = all_tubes(&self.valves);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(12)).show(ui, |ui| match self.tab {
-            Tab::Tubes => self.tube_lab.ui(ui, &mut self.custom_tubes),
-            Tab::Amp => self.amp_lab.ui(ui, &self.custom_tubes),
-            Tab::Computer => self.computer.ui(ui),
+            Tab::Tubes => self.valve_designer.ui(ui, &mut self.valves),
+            Tab::Amp => self.amp_lab.ui(ui, &tubes),
+            Tab::Circuits => self.circuits.ui(ui, &tubes),
             Tab::Designer => {
-                if let Some(design) = self.designer.ui(ui, &self.custom_tubes) {
-                    self.computer.build(design);
+                if let Some(isa) = self.isa_designer.ui(ui, &tubes) {
+                    self.computer.build(isa);
                     self.tab = Tab::Computer;
                 }
             }
+            Tab::Computer => self.computer.ui(ui, &tubes),
         });
     }
 

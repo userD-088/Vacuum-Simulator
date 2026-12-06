@@ -10,7 +10,7 @@ pub struct AmpLab {
     tube: String,
     params: AmpParams,
     #[serde(skip)]
-    cache: Option<(Triode, AmpParams, Result<AmpResult, String>)>,
+    cache: Option<(Tube, AmpParams, Result<AmpResult, String>)>,
 }
 
 impl Default for AmpLab {
@@ -23,8 +23,9 @@ const YELLOW: Color32 = Color32::from_rgb(255, 225, 80);
 const WIRE: Color32 = Color32::from_rgb(185, 190, 200);
 
 impl AmpLab {
-    pub fn ui(&mut self, ui: &mut egui::Ui, custom: &[Triode]) {
-        let tube = find_tube(custom, &self.tube);
+    pub fn ui(&mut self, ui: &mut egui::Ui, tubes: &[Tube]) {
+        let tube = find_tube(tubes, &self.tube);
+        let screen = tube.kind.has_screen();
         let p = &mut self.params;
 
         egui::Panel::left("amp_controls").resizable(false).exact_size(340.0).frame(egui::Frame::new().inner_margin(egui::Margin { right: 12, ..Default::default() })).show(ui, |ui| {
@@ -32,13 +33,13 @@ impl AmpLab {
                 section(ui, "Schaltung: Kathodenbasis-Verstärker", |ui| {
                     let (rect, _) = ui.allocate_exact_size(vec2(310.0, 270.0), Sense::hover());
                     let dc = self.cache.as_ref().and_then(|c| c.2.as_ref().ok()).map(|r| (r.vp_dc, r.vk_dc));
-                    draw_schematic(ui.painter(), rect.min, p, &self.tube, dc);
+                    draw_schematic(ui.painter(), rect.min, p, &self.tube, dc, screen);
                 });
                 ui.add_space(6.0);
                 section(ui, "Regler", |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Röhre");
-                        tube_combo(ui, "amp_tube", custom, &mut self.tube);
+                        tube_combo(ui, "amp_tube", tubes, &mut self.tube);
                     });
                     ui.spacing_mut().slider_width = 140.0;
                     ui.add(Slider::new(&mut p.bplus, 100.0..=400.0).text("Spannung B+").suffix(" V"));
@@ -46,6 +47,11 @@ impl AmpLab {
                     ui.add(Slider::new(&mut ra_k, 10.0..=1000.0).logarithmic(true).text("Ra Anode").suffix(" kΩ"));
                     p.ra = ra_k * 1e3;
                     ui.add(Slider::new(&mut p.rk, 100.0..=10_000.0).logarithmic(true).text("Rk Kathode").suffix(" Ω"));
+                    if screen {
+                        let mut rg2_k = p.rg2 / 1e3;
+                        ui.add(Slider::new(&mut rg2_k, 10.0..=2000.0).logarithmic(true).text("Rg2 Schirmgitter").suffix(" kΩ"));
+                        p.rg2 = rg2_k * 1e3;
+                    }
                     ui.checkbox(&mut p.bypass, "Kathoden-Kondensator (mehr Verstärkung)");
                     ui.add(Slider::new(&mut p.vin, 0.01..=20.0).logarithmic(true).text("Eingang").suffix(" V"));
                     ui.add(Slider::new(&mut p.hz, 20.0..=20_000.0).logarithmic(true).text("Frequenz").suffix(" Hz"));
@@ -68,7 +74,7 @@ impl AmpLab {
         };
 
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
-            readouts(ui, res);
+            readouts(ui, res, tube.pa_max);
             ui.add_space(8.0);
             ui.columns(2, |cols| {
                 let h = (cols[0].available_height() - 60.0) / 2.0;
@@ -92,7 +98,7 @@ impl AmpLab {
                                 let ug = -(i as f64) * step;
                                 let pts: PlotPoints = (0..=80).map(|k| {
                                     let ua = k as f64 * p.bplus / 80.0;
-                                    [ua, tube.plate_current(ua, ug) * 1e3]
+                                    [ua, tube.plate_current(ua, ug, res.vs_dc.map_or(0.0, |s| s - res.vk_dc)) * 1e3]
                                 }).collect();
                                 pl.line(Line::new(format!("Ug {} V", fmt_f(ug, 1)), pts).color(alpha(AMBER, 0.55 - 0.06 * i as f32)).width(1.5));
                             }
@@ -108,10 +114,16 @@ impl AmpLab {
     }
 }
 
-fn readouts(ui: &mut egui::Ui, r: &AmpResult) {
+fn readouts(ui: &mut egui::Ui, r: &AmpResult, pa_max: f64) {
     ui.horizontal_wrapped(|ui| {
         stat_card(ui, &format!("{} V", fmt_f(r.vp_dc, 1)), "Anodenspannung", AMBER);
         stat_card(ui, &format!("{} mA", fmt_f(r.ia_dc_ma, 2)), "Anodenstrom", AMBER);
+        if let Some(vs) = r.vs_dc {
+            stat_card(ui, &format!("{} V", fmt_f(vs, 1)), "Schirmgitter", AMBER);
+        }
+        let hot = r.pa_w > pa_max;
+        let caption = if hot { format!("Anodenverlust · zu heiß! (max {} W)", fmt_f(pa_max, 2)) } else { "Anodenverlust".to_string() };
+        stat_card(ui, &format!("{} W", fmt_f(r.pa_w, 2)), &caption, if hot { RED } else { AMBER });
         stat_card(ui, &format!("−{} V", fmt_f(r.vk_dc, 2)), "Gittervorspannung", AMBER);
         stat_card(ui, &format!("× {}", fmt_f(r.gain, 1)), &format!("Verstärkung ({} dB)", fmt_f(20.0 * r.gain.max(1e-9).log10(), 1)), PHOSPHOR);
         let (verdict, color) = match r.thd {
@@ -166,7 +178,7 @@ fn capacitor_h(p: &Painter, c: Pos2) {
 }
 
 /// Hand-drawn schematic, 310×270, with live DC voltages.
-fn draw_schematic(p: &Painter, o: Pos2, a: &AmpParams, tube: &str, dc: Option<(f64, f64)>) {
+fn draw_schematic(p: &Painter, o: Pos2, a: &AmpParams, tube: &str, dc: Option<(f64, f64)>, screen: bool) {
     let at = |x: f32, y: f32| o + vec2(x, y);
     let wire = |pts: &[(f32, f32)]| {
         p.line(pts.iter().map(|(x, y)| at(*x, *y)).collect(), Stroke::new(1.8, WIRE));
@@ -189,6 +201,17 @@ fn draw_schematic(p: &Painter, o: Pos2, a: &AmpParams, tube: &str, dc: Option<(f
         p.line_segment([at(x, 140.0), at(x + 5.0, 140.0)], Stroke::new(2.0, Color32::WHITE));
     }
     wire(&[(tx - 16.0, 164.0), (tx - 16.0, 160.0), (tx + 16.0, 160.0)]);
+    if screen {
+        // Screen grid: dashed line, fed from B+ through Rg2.
+        for i in 0..5 {
+            let x = tx - 20.0 + i as f32 * 9.0;
+            p.line_segment([at(x, 128.0), at(x + 5.0, 128.0)], Stroke::new(2.0, grid_color(1)));
+        }
+        wire(&[(tx + 22.0, 128.0), (tx + 60.0, 128.0), (tx + 60.0, 50.0)]);
+        wire(&[(tx + 60.0, 30.0), (tx + 60.0, 14.0), (tx, 14.0)]);
+        p.text(at(tx + 66.0, 40.0), Align2::LEFT_CENTER, format!("Rg2 {} kΩ", fmt_int(a.rg2 / 1e3)), FontId::proportional(13.0), AMBER);
+        p.rect_stroke(Rect::from_center_size(at(tx + 60.0, 40.0), vec2(10.0, 20.0)), 1.0, Stroke::new(1.8, Color32::WHITE), StrokeKind::Middle);
+    }
     p.text(at(tx + 38.0, 140.0), Align2::LEFT_CENTER, tube, FontId::proportional(13.0), DIM);
     // Input to grid.
     wire(&[(18.0, 140.0), (tx - 20.0, 140.0)]);

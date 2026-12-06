@@ -1,2 +1,3 @@
 pub mod analog;
-pub mod computer;
+pub mod isa;
+pub mod logic;

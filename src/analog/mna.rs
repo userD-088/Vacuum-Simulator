@@ -1,5 +1,5 @@
 //! Modified nodal analysis with Newton-Raphson, the method SPICE uses.
-use super::tubes::Triode;
+use super::tubes::Tube;
 
 /// Node index; 0 is ground.
 pub type Node = usize;
@@ -11,7 +11,8 @@ pub enum Element {
     VSource { pos: Node, neg: Node, volts: f64 },
     /// offset + amp * sin(2π·hz·t)
     VSine { pos: Node, neg: Node, offset: f64, amp: f64, hz: f64 },
-    Triode { plate: Node, grid: Node, cathode: Node, model: Triode },
+    /// Any tube; `screen` is the screen grid of tetrodes and pentodes.
+    Tube { plate: Node, grid: Node, screen: Option<Node>, cathode: Node, model: Tube },
 }
 
 #[derive(Debug, PartialEq)]
@@ -69,7 +70,7 @@ impl Circuit {
                 Element::Capacitor { farads, .. } => ok(*farads),
                 Element::VSource { volts, .. } => volts.is_finite(),
                 Element::VSine { offset, amp, hz, .. } => offset.is_finite() && amp.is_finite() && hz.is_finite(),
-                Element::Triode { .. } => true,
+                Element::Tube { model, .. } => model.is_valid(),
             };
             if !valid {
                 return Err(SolveError::InvalidValue);
@@ -114,15 +115,8 @@ impl Circuit {
                         stamp_source(&mut a, &mut z, src, *pos, *neg, volts);
                         src += 1;
                     }
-                    Element::Triode { plate, grid, cathode, model } => {
-                        let (vpk, vgk) = (v[*plate] - v[*cathode], v[*grid] - v[*cathode]);
-                        let h = 1e-6;
-                        let ip = model.plate_current(vpk, vgk);
-                        let gp = (model.plate_current(vpk + h, vgk) - model.plate_current(vpk - h, vgk)) / (2.0 * h);
-                        let gm = (model.plate_current(vpk, vgk + h) - model.plate_current(vpk, vgk - h)) / (2.0 * h);
-                        vccs(&mut a, *plate, *cathode, *plate, *cathode, gp);
-                        vccs(&mut a, *plate, *cathode, *grid, *cathode, gm);
-                        inject(&mut z, *cathode, *plate, ip - gp * vpk - gm * vgk);
+                    Element::Tube { plate, grid, screen, cathode, model } => {
+                        stamp_tube(&mut a, &mut z, &v, [*plate, *grid, screen.unwrap_or(0)], screen.is_some(), *cathode, model);
                     }
                 }
             }
@@ -137,6 +131,39 @@ impl Circuit {
             }
         }
         Err(SolveError::NoConvergence)
+    }
+}
+
+/// Linearised tube: plate and screen currents as functions of the terminal voltages.
+fn stamp_tube(a: &mut [Vec<f64>], z: &mut [f64], v: &[f64], t: [Node; 3], has_screen: bool, k: Node, model: &Tube) {
+    let vt = [v[t[0]] - v[k], v[t[1]] - v[k], if has_screen { v[t[2]] - v[k] } else { 0.0 }];
+    let f = |x: [f64; 3]| {
+        let (ia, is) = model.currents(x[0], x[1], x[2]);
+        [ia, is]
+    };
+    let i0 = f(vt);
+    let terms = if has_screen { 3 } else { 2 };
+    let mut g = [[0.0; 3]; 2];
+    for c in 0..terms {
+        let h = 1e-6 * (1.0 + vt[c].abs());
+        let (mut up, mut dn) = (vt, vt);
+        up[c] += h;
+        dn[c] -= h;
+        let (hi, lo) = (f(up), f(dn));
+        for out in 0..2 {
+            g[out][c] = (hi[out] - lo[out]) / (2.0 * h);
+        }
+    }
+    for (out, node) in [(0, t[0]), (1, t[2])] {
+        if out == 1 && !has_screen {
+            continue;
+        }
+        let mut constant = i0[out];
+        for c in 0..terms {
+            vccs(a, node, k, t[c], k, g[out][c]);
+            constant -= g[out][c] * vt[c];
+        }
+        inject(z, k, node, constant);
     }
 }
 
@@ -204,14 +231,14 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
 
 /// Classic common-cathode stage: 250 V supply, 100k plate, 1.5k cathode, 1M grid leak.
 /// Returns the circuit and its (plate, cathode) nodes.
-pub fn common_cathode(model: Triode) -> (Circuit, Node, Node) {
+pub fn common_cathode(model: Tube) -> (Circuit, Node, Node) {
     let mut c = Circuit::default();
     let (bplus, plate, grid, cathode) = (c.node(), c.node(), c.node(), c.node());
     c.add(Element::VSource { pos: bplus, neg: 0, volts: 250.0 });
     c.add(Element::Resistor { a: bplus, b: plate, ohms: 100e3 });
     c.add(Element::Resistor { a: grid, b: 0, ohms: 1e6 });
     c.add(Element::Resistor { a: cathode, b: 0, ohms: 1.5e3 });
-    c.add(Element::Triode { plate, grid, cathode, model });
+    c.add(Element::Tube { plate, grid, screen: None, cathode, model });
     (c, plate, cathode)
 }
 

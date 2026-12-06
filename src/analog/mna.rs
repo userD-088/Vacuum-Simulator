@@ -7,7 +7,10 @@ pub type Node = usize;
 #[derive(Clone, Debug)]
 pub enum Element {
     Resistor { a: Node, b: Node, ohms: f64 },
+    Capacitor { a: Node, b: Node, farads: f64 },
     VSource { pos: Node, neg: Node, volts: f64 },
+    /// offset + amp * sin(2π·hz·t)
+    VSine { pos: Node, neg: Node, offset: f64, amp: f64, hz: f64 },
     Triode { plate: Node, grid: Node, cathode: Node, model: Triode },
 }
 
@@ -38,21 +41,52 @@ impl Circuit {
         self.elements.push(e);
     }
 
-    /// DC operating point. Returns node voltages, index 0 is ground.
+    /// DC operating point (capacitors open). Returns node voltages, index 0 is ground.
     pub fn operating_point(&self) -> Result<Vec<f64>, SolveError> {
-        let n = self.nodes;
-        let mut srcs = 0;
+        self.check()?;
+        self.newton(vec![0.0; self.nodes + 1], 0.0, None)
+    }
+
+    /// Backward-Euler transient from the operating point: `steps` points spaced `dt` apart.
+    pub fn transient(&self, dt: f64, steps: usize) -> Result<Vec<Vec<f64>>, SolveError> {
+        if !(dt > 0.0) {
+            return Err(SolveError::InvalidValue);
+        }
+        let mut out = vec![self.operating_point()?];
+        for k in 1..steps {
+            let prev = out.last().unwrap();
+            let v = self.newton(prev.clone(), k as f64 * dt, Some((dt, prev)))?;
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn check(&self) -> Result<(), SolveError> {
+        let ok = |x: f64| x > 0.0 && x.is_finite();
         for e in &self.elements {
-            match e {
-                Element::Resistor { ohms, .. } if !(*ohms > 0.0 && ohms.is_finite()) => {
-                    return Err(SolveError::InvalidValue)
-                }
-                Element::VSource { .. } => srcs += 1,
-                _ => {}
+            let valid = match e {
+                Element::Resistor { ohms, .. } => ok(*ohms),
+                Element::Capacitor { farads, .. } => ok(*farads),
+                Element::VSource { volts, .. } => volts.is_finite(),
+                Element::VSine { offset, amp, hz, .. } => offset.is_finite() && amp.is_finite() && hz.is_finite(),
+                Element::Triode { .. } => true,
+            };
+            if !valid {
+                return Err(SolveError::InvalidValue);
             }
         }
+        Ok(())
+    }
+
+    /// Newton iteration at time `t`; `caps` = (dt, previous voltages) turns capacitors on.
+    fn newton(&self, mut v: Vec<f64>, t: f64, caps: Option<(f64, &[f64])>) -> Result<Vec<f64>, SolveError> {
+        let n = self.nodes;
+        let srcs = self
+            .elements
+            .iter()
+            .filter(|e| matches!(e, Element::VSource { .. } | Element::VSine { .. }))
+            .count();
         let size = n + srcs;
-        let mut v = vec![0.0; n + 1];
 
         for _ in 0..500 {
             let mut a = vec![vec![0.0; size]; size];
@@ -63,20 +97,21 @@ impl Circuit {
             }
             for e in &self.elements {
                 match e {
-                    Element::Resistor { a: p, b: q, ohms } => {
-                        let g = 1.0 / ohms;
-                        vccs(&mut a, *p, *q, *p, *q, g);
+                    Element::Resistor { a: p, b: q, ohms } => vccs(&mut a, *p, *q, *p, *q, 1.0 / ohms),
+                    Element::Capacitor { a: p, b: q, farads } => {
+                        if let Some((dt, prev)) = caps {
+                            let g = farads / dt;
+                            vccs(&mut a, *p, *q, *p, *q, g);
+                            inject(&mut z, *p, *q, g * (prev[*p] - prev[*q]));
+                        }
                     }
                     Element::VSource { pos, neg, volts } => {
-                        if let Some(i) = row(*pos) {
-                            a[src][i] += 1.0;
-                            a[i][src] += 1.0;
-                        }
-                        if let Some(i) = row(*neg) {
-                            a[src][i] -= 1.0;
-                            a[i][src] -= 1.0;
-                        }
-                        z[src] = *volts;
+                        stamp_source(&mut a, &mut z, src, *pos, *neg, *volts);
+                        src += 1;
+                    }
+                    Element::VSine { pos, neg, offset, amp, hz } => {
+                        let volts = offset + amp * (std::f64::consts::TAU * hz * t).sin();
+                        stamp_source(&mut a, &mut z, src, *pos, *neg, volts);
                         src += 1;
                     }
                     Element::Triode { plate, grid, cathode, model } => {
@@ -87,13 +122,7 @@ impl Circuit {
                         let gm = (model.plate_current(vpk, vgk + h) - model.plate_current(vpk, vgk - h)) / (2.0 * h);
                         vccs(&mut a, *plate, *cathode, *plate, *cathode, gp);
                         vccs(&mut a, *plate, *cathode, *grid, *cathode, gm);
-                        let ieq = ip - gp * vpk - gm * vgk;
-                        if let Some(i) = row(*plate) {
-                            z[i] -= ieq;
-                        }
-                        if let Some(i) = row(*cathode) {
-                            z[i] += ieq;
-                        }
+                        inject(&mut z, *cathode, *plate, ip - gp * vpk - gm * vgk);
                     }
                 }
             }
@@ -124,6 +153,26 @@ fn vccs(a: &mut [Vec<f64>], p: Node, q: Node, cp: Node, cn: Node, g: f64) {
             }
         }
     }
+}
+
+/// Constant current `i` pushed into node `p` and taken out of node `q`.
+fn inject(z: &mut [f64], p: Node, q: Node, i: f64) {
+    if let Some(r) = row(p) {
+        z[r] += i;
+    }
+    if let Some(r) = row(q) {
+        z[r] -= i;
+    }
+}
+
+fn stamp_source(a: &mut [Vec<f64>], z: &mut [f64], k: usize, pos: Node, neg: Node, volts: f64) {
+    for (node, s) in [(pos, 1.0), (neg, -1.0)] {
+        if let Some(i) = row(node) {
+            a[k][i] += s;
+            a[i][k] += s;
+        }
+    }
+    z[k] = volts;
 }
 
 /// Gaussian elimination with partial pivoting.
@@ -188,6 +237,22 @@ mod tests {
         let a = c.node();
         c.add(Element::Resistor { a, b: 0, ohms: 0.0 });
         assert_eq!(c.operating_point(), Err(SolveError::InvalidValue));
+    }
+
+    #[test]
+    fn rc_lowpass_at_corner_frequency() {
+        // At f = 1/(2πRC) the output amplitude is 1/√2 of the input.
+        let (r, cap) = (1e3, 1e-6);
+        let hz = 1.0 / (std::f64::consts::TAU * r * cap);
+        let mut c = Circuit::default();
+        let (inp, out) = (c.node(), c.node());
+        c.add(Element::VSine { pos: inp, neg: 0, offset: 0.0, amp: 1.0, hz });
+        c.add(Element::Resistor { a: inp, b: out, ohms: r });
+        c.add(Element::Capacitor { a: out, b: 0, farads: cap });
+        let per = 1000;
+        let wave = c.transient(1.0 / (hz * per as f64), 10 * per).unwrap();
+        let peak = wave[8 * per..].iter().map(|v| v[out].abs()).fold(0.0, f64::max);
+        assert!((peak - 0.7071).abs() < 0.01, "{peak}");
     }
 
     #[test]

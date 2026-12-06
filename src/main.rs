@@ -22,4 +22,7 @@ fn main() {
             Err(e) => println!("Verstärkerstufe: Fehler {e:?}\n"),
         }
     }
+    // Keeps the window open when the .exe is started by double-click.
+    println!("Enter drücken zum Beenden ...");
+    let _ = std::io::stdin().read_line(&mut String::new());
 }
